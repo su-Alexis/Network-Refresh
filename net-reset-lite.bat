@@ -670,7 +670,7 @@ exit /b 0
 
 rem  :capture_dns - list adapters with hand-set DNS as  name|servers
 :capture_dns
-powershell -NoProfile -Command "Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $p = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $_.InterfaceGuid; $ns = (Get-ItemProperty -Path $p -Name NameServer -ErrorAction SilentlyContinue).NameServer; if ($ns) { $_.Name + '|' + $ns } }" > "%DNSTMP%" 2>nul
+powershell -NoProfile -Command "Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $p = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $_.InterfaceGuid; $ns = [string](Get-ItemProperty -Path $p -Name NameServer -ErrorAction SilentlyContinue).NameServer; $ns = (@($ns -split '[,\s\0]+' | Where-Object { $_ }) -join ','); if ($ns) { $_.Name + '|' + $ns } }" > "%DNSTMP%" 2>nul
 exit /b 0
 
 rem  :show_dns - print the static DNS servers as they stand right now
@@ -768,9 +768,10 @@ if "%DRYRUN%"=="1" (
     exit /b 0
 )
 %CMD% >>"%LOG%" 2>&1
-if errorlevel 1 (
+set "STEPRC=!errorlevel!"
+if not "!STEPRC!"=="0" (
     set /a FAILS+=1
-    echo      [FAIL] exit code !errorlevel!
+    echo      [FAIL] exit code !STEPRC!
     >>"%LOG%" echo     result: FAILED
 ) else (
     echo      [ ok ]
