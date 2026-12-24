@@ -28,7 +28,7 @@ net-reset-lite.bat /?          list every option
 | `/verify` | Connectivity checks only. Changes nothing, needs no admin. |
 | `/y` | Skip the confirmation prompt. |
 | `/force` | Run even from a remote session. |
-| `/adapter` | Also bounce the physical adapters — a harder reset of the link itself, still no reboot. Virtual adapters are left alone on purpose. |
+| `/adapter` | Also bounce the physical adapters — a harder reset of the link itself, still no reboot. Virtual adapters are not restarted, but a VM bridged to a physical adapter drops along with it. |
 | `/proxy` | Also clear the system-wide WinHTTP proxy. Off by default. |
 
 Exit codes:
@@ -37,7 +37,7 @@ Exit codes:
 |---|---|
 | `0` | Network is up |
 | `1` | Cancelled at the confirmation prompt |
-| `2` | Refused because it was started from a remote session |
+| `2` | Refused: started from a remote session without `/force`, or from a network folder |
 | `3` | Still down afterwards — escalate |
 | `64` | Bad argument |
 
@@ -96,6 +96,9 @@ It checks connectivity before and after, in the same run, and gives a verdict:
 
 Both sets of checks go into the log so you can compare them.
 
+Plenty of networks block ping and work fine. So if the internet does not answer one,
+the check tries a TCP connection and then asks Windows before it says down.
+
 ## What it writes
 
 A timestamped log, `netlite_<stamp>.log`, in `netreset-logs\` beside the script,
@@ -109,8 +112,10 @@ its own filename prefix, so the two never collide.
 - Every command is a standard, documented Microsoft tool: `ipconfig`, `netsh`,
   `nbtstat`, `arp`. Nothing is downloaded.
 - `/dryrun` and `/verify` cannot change anything, so neither needs admin rights.
-- `/adapter` leaves virtual adapters alone deliberately, so hypervisor networking
-  is not disturbed.
+- `/adapter` does not restart virtual adapters. A VM bridged to a physical adapter
+  still loses its network while that adapter restarts.
+- It does not run from a network folder: between release and renew there is no
+  network, and Windows would lose the script half way through.
 - The confirmation prompt re-asks quietly on a mistyped key rather than beeping,
   and gives up after ten unusable answers so the script cannot hang when another
   script drives it.

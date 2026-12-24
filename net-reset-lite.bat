@@ -7,6 +7,11 @@ set "SCRIPT=%~f0"
 set "SCRIPTDIR=%~dp0"
 title Network Refresh - no reboot required
 
+rem  cmd looks in the current folder before System32, so a planted netsh.exe
+rem  or powershell.exe next to this script would be run instead of the real
+rem  one, as administrator. This variable switches that lookup off.
+set "NoDefaultCurrentDirectoryInExePath=1"
+
 rem =====================================================================
 rem  net-reset-lite.bat  -  refresh the network WITHOUT a reboot
 rem
@@ -36,7 +41,8 @@ rem    net-reset-lite.bat /verify
 rem
 rem    /adapter   also bounce the physical network adapters - a harder
 rem               reset of the link itself, still no reboot. Virtual
-rem               adapters - VMware, Hyper-V - are left alone on purpose.
+rem               adapters - VMware, Hyper-V - are not restarted, but a VM
+rem               bridged to a physical adapter drops with that adapter.
 rem    /proxy     also clear the system-wide WinHTTP proxy. Off by default
 rem               because it changes configuration rather than refreshing
 rem               state - if a proxy is needed here, this removes it.
@@ -62,11 +68,14 @@ rem      unreachable" for the target, so reachability is tested with
 rem      Test-Connection, which yields a result only for a real reply.
 rem      Matching ping's output for "TTL=" would have worked too, but only
 rem      on an English Windows.
+rem    A missing ping reply does not prove much either: plenty of networks
+rem      drop ping to the internet and work fine. So "Internet" also tries a
+rem      TCP connection, and then asks Windows, before it says down.
 rem
 rem  Exit codes, so this can be driven from another script:
 rem      0   network is up afterwards, or a dry run
 rem      1   cancelled at the confirmation prompt
-rem      2   refused: remote session and no /force
+rem      2   refused: remote session and no /force, or a network folder
 rem      3   ran, but the network is still down - escalate
 rem      64  bad argument, nothing was run
 rem
@@ -124,9 +133,16 @@ set "PSSCRIPT=%SCRIPT:'=''%"
 set "PSARGS="
 if defined ALLARGS set "PSARGS=!ALLARGS:'=''!"
 
-rem  /verify only reads and /dryrun only prints, so neither needs elevating
+rem  Between /release and /renew there is no network, and cmd reads a batch
+rem  file from disk line by line, so a copy on a network share would stop
+rem  there and leave the PC without an address.
+if "%DRYRUN%"=="0" if "%VERIFY%"=="0" if "!SCRIPTDIR:~0,2!"=="\\" goto :unc_abort
+
+rem  /verify only reads and /dryrun only prints, so neither needs elevating.
+rem  fltmc rather than "net session": that one also fails when the Server
+rem  service is off, and then the elevated copy relaunches itself forever.
 if "%DRYRUN%"=="0" if "%VERIFY%"=="0" (
-    net session >nul 2>&1
+    fltmc >nul 2>&1
     if errorlevel 1 (
         echo Administrator rights are required - re-launching elevated...
         if not defined PSARGS (
@@ -143,9 +159,6 @@ if "%DRYRUN%"=="0" if "%VERIFY%"=="0" (
         exit /b
     )
 )
-
-rem elevation drops us in C:\Windows\System32, so go back to the script
-cd /d "%SCRIPTDIR%"
 
 rem ---------- set up logging -------------------------------------------
 set "LOGDIR=%SCRIPTDIR%netreset-logs"
@@ -193,7 +206,8 @@ echo.
 echo   Nothing here needs a reboot. The TCP/IP and Winsock stacks
 echo   are NOT touched - that is net-reset-reboot.bat's job.
 echo.
-if "%DO_ADAPTER%"=="1" echo   /adapter: the physical adapters will also be bounced.
+if "%DO_ADAPTER%"=="1" echo   /adapter: the physical adapters will also be bounced. VMs that
+if "%DO_ADAPTER%"=="1" echo             are bridged to one lose their network with it.
 if "%DO_PROXY%"=="1"   echo   /proxy:   the WinHTTP proxy will also be cleared.
 echo   Expect to be offline for a few seconds around the renew.
 echo.
@@ -562,7 +576,7 @@ if defined GW (
     >>"%LOG%" echo CHECK: default gateway - none found
     set "CHK_GW=none"
 )
-call :check_ping "Internet 8.8.8.8" "8.8.8.8"
+call :check_net
 set "CHK_NET=!CHKRESULT!"
 call :check_dns
 set "CHK_DNS=!CHKRESULT!"
@@ -600,6 +614,33 @@ if errorlevel 1 (
     >>"%LOG%" echo     result: unreachable
 ) else (
     echo      %~1  [ up ]
+    >>"%LOG%" echo     result: reachable
+    set "CHKRESULT=up"
+)
+exit /b 0
+
+rem  :check_net - ping first, because it is quick. Plenty of networks drop
+rem  ping and are otherwise fine, and calling those "down" sends people to a
+rem  full stack reset they do not need. So then try a real TCP connection,
+rem  and last ask Windows itself, which also knows about proxies.
+:check_net
+set "CHKRESULT=down"
+>>"%LOG%" echo CHECK: Internet
+if "%DRYRUN%"=="1" (
+    echo      Internet                    [dry ]
+    >>"%LOG%" echo     result: skipped - dry run
+    set "CHKRESULT=dry"
+    exit /b 0
+)
+set "PS=$ProgressPreference = 'SilentlyContinue'; if (Test-Connection -ComputerName 8.8.8.8 -Count 2 -ErrorAction SilentlyContinue) { 'ping reply from 8.8.8.8'; exit 0 }; 'no ping reply from 8.8.8.8 - some networks block ping, so looking further';"
+set "PS=!PS! if (Test-NetConnection -ComputerName 1.1.1.1 -Port 443 -InformationLevel Quiet -WarningAction SilentlyContinue) { 'connected to 1.1.1.1 on TCP port 443'; exit 0 }; 'no TCP connection to 1.1.1.1 port 443';"
+set "PS=!PS! if (@(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { [string]$_.IPv4Connectivity -eq 'Internet' -or [string]$_.IPv6Connectivity -eq 'Internet' }).Count) { 'Windows reports internet access'; exit 0 }; 'Windows reports no internet access'; exit 1"
+powershell -NoProfile -Command "!PS!" >>"%LOG%" 2>&1
+if errorlevel 1 (
+    echo      Internet                    [down]
+    >>"%LOG%" echo     result: unreachable
+) else (
+    echo      Internet                    [ up ]
     >>"%LOG%" echo     result: reachable
     set "CHKRESULT=up"
 )
@@ -684,8 +725,8 @@ if /i "%SVCSTATE%"=="Running" (
 exit /b 0
 
 rem  :bounce_adapters - disable and re-enable the physical adapters.
-rem  Scoped to -Physical so VMware and Hyper-V switches are left alone;
-rem  bouncing those would disrupt running VMs for no benefit here.
+rem  Scoped to -Physical so VMware and Hyper-V switches are not restarted.
+rem  A VM bridged to a physical adapter still drops along with it.
 rem  Still no reboot - the driver reloads on its own.
 :bounce_adapters
 set /a STEPNUM+=1
@@ -783,6 +824,18 @@ pause
 endlocal
 exit /b 2
 
+:unc_abort
+echo.
+echo   This script is on a network folder:
+echo     !SCRIPTDIR!
+echo   The refresh drops the network for a moment, and Windows would lose
+echo   the script half way through, leaving you without an address. Copy it
+echo   to a folder on this PC and run it from there. Nothing was changed.
+echo.
+if "%ASSUME_YES%"=="0" pause
+endlocal
+exit /b 2
+
 :badarg
 echo.
 echo ===============================================================
@@ -819,14 +872,14 @@ echo   ARP, destination and neighbour caches, then releases and renews
 echo   the DHCP leases. Checks connectivity before and after.
 echo.
 echo   /adapter   also bounce the physical adapters - still no reboot.
-echo              Virtual adapters are left alone.
+echo              VMs bridged to one drop along with it.
 echo   /proxy     also clear the system-wide WinHTTP proxy
 echo   /y         skip the confirmation prompt
 echo   /force     run even from a remote session
 echo   /dryrun    print the commands without running them
 echo   /verify    connectivity checks only. Changes nothing, no admin.
 echo.
-echo   Exit codes: 0 up, 1 cancelled, 2 remote refused, 3 still down,
+echo   Exit codes: 0 up, 1 cancelled, 2 refused, 3 still down,
 echo               64 bad argument.
 echo.
 echo   Nothing in this script requires a reboot. For the TCP/IP and
